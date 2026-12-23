@@ -4,7 +4,6 @@
 [![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
 [![MSRV](https://img.shields.io/badge/MSRV-1.86-blue)](https://blog.rust-lang.org/2025/04/03/Rust-1.86.0)
 
-
 > Pure-Rust client for **Cloudflare quick tunnels**
 > (`https://*.trycloudflare.com`). Speaks QUIC + Cap'n Proto-RPC
 > against the `argotunnel` edge directly — no `cloudflared`

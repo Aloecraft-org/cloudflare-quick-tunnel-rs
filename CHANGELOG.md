@@ -49,7 +49,6 @@ on top of shadow3aaa's fork of lordmacu's 0.3.1.
 
 ## [0.3.1] — 2026-05-14
 
-
 ### Changed
 
 - **MSRV bumped 1.85 → 1.86.** `icu_*` 2.2.0 (transitive under
