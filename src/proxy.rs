@@ -840,4 +840,206 @@ mod tests {
         assert!(s.is_upgrade);
         assert!(!s.poolable());
     }
+
+    // ── Known-bug reproductions ─────────────────────────────────────────────
+    //
+    // Every `bug_*` test below FAILS on purpose: each one pins down a
+    // defect in the keep-alive path and goes green once it is fixed.
+    // They drive `proxy_http` against a scripted TCP origin on
+    // 127.0.0.1, with an in-memory buffer standing in for the edge.
+    // Run just these with `cargo test --lib bug_`.
+
+    use tokio::net::TcpListener;
+
+    /// How long a single proxied request may take before we call it hung.
+    /// Everything here is loopback, so a healthy run takes milliseconds.
+    const HANG_DEADLINE: Duration = Duration::from_secs(2);
+
+    /// Origin that answers every request head with the same canned
+    /// `response`. With `close_after_response` it drops the socket after
+    /// each answer (without having advertised `Connection: close`);
+    /// otherwise it keeps the connection open for the next request, like
+    /// any keep-alive HTTP/1.1 server.
+    async fn spawn_origin(response: &'static [u8], close_after_response: bool) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut seen = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    loop {
+                        // Wait for one complete request head.
+                        while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                            match sock.read(&mut tmp).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => seen.extend_from_slice(&tmp[..n]),
+                            }
+                        }
+                        seen.clear();
+                        if sock.write_all(response).await.is_err() || close_after_response {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    fn bodiless_request(method: &str) -> ConnectRequest {
+        ConnectRequest {
+            dest: "https://abc.trycloudflare.com/probe".into(),
+            conn_type: ConnectionType::Http,
+            metadata: vec![
+                (HTTP_METHOD_KEY.into(), method.into()),
+                (HTTP_HOST_KEY.into(), "abc.trycloudflare.com".into()),
+            ],
+        }
+    }
+
+    /// What the proxy wrote towards the edge for one request.
+    struct EdgeOutput {
+        status: u16,
+        body: Vec<u8>,
+    }
+
+    /// Proxy one bodiless request to the origin on `port`. `Err` carries a
+    /// description of what went wrong (hang or proxy error) so each test
+    /// can fail with a readable message.
+    async fn proxy_once(pool: &Arc<Pool>, port: u16, method: &str) -> Result<EdgeOutput, String> {
+        let mut out: Vec<u8> = Vec::new();
+        let from_edge = futures::io::Cursor::new(Vec::<u8>::new());
+        let outcome = tokio::time::timeout(
+            HANG_DEADLINE,
+            proxy_http(
+                port,
+                bodiless_request(method),
+                from_edge,
+                &mut out,
+                StreamCounters::default(),
+                pool.clone(),
+            ),
+        )
+        .await;
+        match outcome {
+            Err(_) => Err(format!(
+                "proxy_http did not finish within {HANG_DEADLINE:?}"
+            )),
+            Ok(Err(e)) => Err(format!("proxy_http failed: {e}")),
+            Ok(Ok(())) => Ok(decode_edge_output(&out)),
+        }
+    }
+
+    /// Split the bytes written to the edge into the `ConnectResponse`
+    /// status and the body bytes that follow it.
+    fn decode_edge_output(out: &[u8]) -> EdgeOutput {
+        assert!(out.len() >= 8, "nothing was written to the edge");
+        assert_eq!(&out[..6], &stream::DATA_STREAM_SIGNATURE);
+        let mut rest = &out[8..];
+        let msg = capnp::serialize::read_message(&mut rest, capnp::message::ReaderOptions::new())
+            .expect("ConnectResponse capnp message");
+        let root: crate::quic_metadata_protocol_capnp::connect_response::Reader =
+            msg.get_root().expect("ConnectResponse root");
+        let mut status = None;
+        for m in root.get_metadata().expect("metadata").iter() {
+            let key = m.get_key().unwrap().to_string().unwrap();
+            if key == HTTP_STATUS_KEY {
+                status = m.get_val().unwrap().to_string().unwrap().parse().ok();
+            }
+        }
+        EdgeOutput {
+            status: status.expect("HttpStatus metadata entry"),
+            body: rest.to_vec(),
+        }
+    }
+
+    /// A 204 has no body and no Content-Length. On a keep-alive origin
+    /// the proxy must finish after the head; today it reads until the
+    /// origin closes the socket, which a keep-alive origin does not do.
+    #[tokio::test]
+    async fn bug_keepalive_204_without_content_length_hangs() {
+        let port = spawn_origin(b"HTTP/1.1 204 No Content\r\n\r\n", false).await;
+        let pool = Arc::new(Pool::new(port));
+        let out = proxy_once(&pool, port, "GET").await.expect("204 response");
+        assert_eq!(out.status, 204);
+        assert!(out.body.is_empty());
+    }
+
+    /// A HEAD response advertises the Content-Length of the body it is
+    /// *not* sending. Today the proxy waits for those bytes forever.
+    #[tokio::test]
+    async fn bug_head_response_waits_for_a_body_that_never_comes() {
+        let port = spawn_origin(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", false).await;
+        let pool = Arc::new(Pool::new(port));
+        let out = proxy_once(&pool, port, "HEAD")
+            .await
+            .expect("HEAD response");
+        assert_eq!(out.status, 200);
+        assert!(out.body.is_empty());
+    }
+
+    /// A chunked response ends at its terminating zero-length chunk.
+    /// Today the proxy ignores the framing and reads until the origin
+    /// closes the socket, so a keep-alive origin stalls the stream.
+    #[tokio::test]
+    async fn bug_keepalive_chunked_response_hangs() {
+        let port = spawn_origin(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+            false,
+        )
+        .await;
+        let pool = Arc::new(Pool::new(port));
+        let out = proxy_once(&pool, port, "GET")
+            .await
+            .expect("chunked response");
+        assert_eq!(out.status, 200);
+    }
+
+    /// The edge should receive the decoded payload, as it does from
+    /// cloudflared (whose Go HTTP client strips chunked framing before
+    /// the body reaches the tunnel). Today the chunk-size lines and CRLFs
+    /// are forwarded as if they were body bytes. The origin closes after
+    /// answering here, so this test isolates the framing from the hang.
+    ///
+    /// NOTE: the expectation mirrors cloudflared; it has not been checked
+    /// against the live edge.
+    #[tokio::test]
+    async fn bug_chunked_response_is_forwarded_with_chunk_framing() {
+        let port = spawn_origin(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+            true,
+        )
+        .await;
+        let pool = Arc::new(Pool::new(port));
+        let out = proxy_once(&pool, port, "GET")
+            .await
+            .expect("chunked response");
+        assert_eq!(String::from_utf8_lossy(&out.body), "hello");
+    }
+
+    /// An origin may close an idle keep-alive socket at any time. The
+    /// next request that draws that dead socket from the pool should be
+    /// served on a fresh connection; today it fails outright and nothing
+    /// is written back to the edge.
+    #[tokio::test]
+    async fn bug_stale_pooled_socket_fails_the_next_request() {
+        let port = spawn_origin(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", true).await;
+        let pool = Arc::new(Pool::new(port));
+
+        // First request succeeds and parks its socket in the pool; the
+        // origin then closes its end.
+        let first = proxy_once(&pool, port, "GET").await.expect("first request");
+        assert_eq!(first.body, b"ok");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let second = proxy_once(&pool, port, "GET")
+            .await
+            .expect("second request, after the origin closed the pooled socket");
+        assert_eq!(second.status, 200);
+        assert_eq!(second.body, b"ok");
+    }
 }

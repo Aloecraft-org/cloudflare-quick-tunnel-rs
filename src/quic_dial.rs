@@ -116,8 +116,17 @@ pub fn build_endpoint() -> Result<Endpoint, TunnelError> {
 fn install_crypto_provider() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = ring_provider().install_default();
     });
+}
+
+/// The ring-backed rustls provider. rustls 0.23.48 deprecated it for
+/// lacking post-quantum key exchange; the replacement (aws-lc-rs) needs
+/// a C toolchain, which defeats the point of this crate, so we stay on
+/// ring and keep the `allow` confined to this one function.
+#[allow(deprecated)]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
 }
 
 fn build_client_config() -> Result<ClientConfig, TunnelError> {
@@ -150,7 +159,9 @@ fn build_client_config() -> Result<ClientConfig, TunnelError> {
         "trust anchors built"
     );
 
-    let mut tls = RustlsClientConfig::builder()
+    let mut tls = RustlsClientConfig::builder_with_provider(Arc::new(ring_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| TunnelError::Internal(format!("rustls protocol versions: {e}")))?
         .with_root_certificates(roots)
         .with_no_client_auth();
     tls.alpn_protocols = vec![ALPN.to_vec()];

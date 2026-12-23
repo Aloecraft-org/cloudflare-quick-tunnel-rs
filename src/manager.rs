@@ -477,4 +477,70 @@ mod tests {
         assert_eq!(backoff(6), Duration::from_secs(30));
         assert_eq!(backoff(20), Duration::from_secs(30));
     }
+
+    /// Known bug, FAILS on purpose until fixed (run with
+    /// `cargo test --lib bug_`).
+    ///
+    /// Shutdown is signalled with `Notify::notify_waiters()`, which only
+    /// wakes tasks that are already waiting. A reactor that is busy in
+    /// `connect_cycle` when the signal fires (an HA leg still doing its
+    /// first registration, or any leg mid-reconnect) never sees it, so
+    /// `shutdown()` waits on that reactor indefinitely.
+    ///
+    /// The 50ms sleep stands in for the in-flight `connect_cycle`; the
+    /// clock is paused, so the test never touches the network: it is
+    /// decided at 500ms of virtual time, before the reactor's first 1s
+    /// backoff would let it dial anything.
+    #[tokio::test(start_paused = true)]
+    async fn bug_shutdown_hangs_when_a_reactor_is_not_yet_waiting() {
+        let shutdown = Arc::new((
+            tokio::sync::Notify::new(),
+            std::sync::Mutex::new(DEFAULT_GRACE_PERIOD),
+        ));
+        let metrics = SupervisorMetrics::default();
+        let reconnects = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let endpoint = build_endpoint().expect("endpoint");
+        let auth = TunnelAuth {
+            account_tag: "test".into(),
+            tunnel_secret: vec![0; 32],
+        };
+
+        let leg = tokio::spawn({
+            let shutdown = shutdown.clone();
+            let metrics = metrics.clone();
+            let reconnects = reconnects.clone();
+            async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                reactor_loop_after_failure(
+                    1,
+                    endpoint,
+                    auth,
+                    Uuid::nil(),
+                    1,
+                    metrics,
+                    reconnects,
+                    Arc::new(Pool::new(1)),
+                    shutdown,
+                )
+                .await;
+            }
+        });
+
+        let handle = QuickTunnelHandle {
+            url: "https://example.trycloudflare.com".into(),
+            tunnel_id: Uuid::nil(),
+            account_tag: "test".into(),
+            location: "test".into(),
+            shutdown,
+            reactors: vec![leg],
+            metrics_view: metrics,
+            reconnects,
+        };
+
+        let finished = tokio::time::timeout(Duration::from_millis(500), handle.shutdown()).await;
+        assert!(
+            finished.is_ok(),
+            "shutdown() was still waiting on a reactor that missed the signal"
+        );
+    }
 }

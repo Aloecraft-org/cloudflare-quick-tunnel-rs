@@ -1,13 +1,14 @@
 # ── Top-level production crate ────────────────────────────────────────────────
 
+
 [package]
-name        = "dl-cloudflare-quick-tunnel"
+name        = "cloudflare-quick-tunnel"
 version     = "0.3.1"
 edition     = "2021"
 license     = "MIT OR Apache-2.0"
 description = "Pure-Rust client for Cloudflare quick tunnels (https://*.trycloudflare.com) — no cloudflared subprocess. Speaks QUIC + capnp-RPC to the argotunnel edge directly. HTTP/1.1 + WebSocket Upgrade, HA pool, TCP keep-alive."
-repository  = "https://github.com/shadow3aaa/cloudflare-quick-tunnel-rs"
-homepage    = "https://github.com/shadow3aaa/cloudflare-quick-tunnel-rs"
+repository  = "https://github.com/Aloecraft-org/cloudflare-quick-tunnel-rs"
+homepage    = "https://github.com/Aloecraft-org/cloudflare-quick-tunnel-rs"
 readme      = "README.md"
 keywords    = ["cloudflare", "tunnel", "quic", "trycloudflare", "argotunnel"]
 categories  = ["network-programming"]
@@ -21,6 +22,7 @@ rust-version = "1.86"
 
 include = [
     "src/**/*",
+    "examples/**/*",
     "schemas/**/*",
     "cf-edge-roots.pem",
     "README.md",
@@ -65,3 +67,18 @@ capnp-futures      = "0.20"
 
 # Bridges tokio's AsyncRead/Write to futures-io which capnp-rpc speaks.
 tokio-util         = { version = "0.7", features = ["compat"] }
+
+[dev-dependencies]
+# `full` covers what the tests and the example need beyond the library's
+# own feature set: `signal` (examples/serve.rs) and `test-util`
+# (paused-clock tests).
+tokio              = { version = "1", features = ["full", "test-util"] }
+# wiremock 0.6.5 uses `if let chains` (Rust 1.88+ feature). Our
+# MSRV is 1.86; pin the last 0.6.x that doesn't use them. Dev-only
+# dep, so consumers don't see this constraint.
+wiremock           = "=0.6.4"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[[example]]
+name = "serve"
+path = "examples/serve.rs"

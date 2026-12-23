@@ -4,7 +4,51 @@ All notable changes to this project will be documented here. The
 format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versions follow [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+Changes made in the
+[Aloecraft-org fork](https://github.com/Aloecraft-org/cloudflare-quick-tunnel-rs),
+on top of shadow3aaa's fork of lordmacu's 0.3.1.
+
+### Changed
+
+- **Package renamed back to `cloudflare-quick-tunnel`** (shadow3aaa's
+  fork had renamed it to `dl-cloudflare-quick-tunnel`), so the library
+  is `cloudflare_quick_tunnel` again, matching the README, the tests
+  and the example. `repository` / `homepage` and the README badges now
+  point at this fork.
+- `Cargo.lock` is committed, resolved against the 1.86 MSRV, so CI no
+  longer breaks when a dependency publishes a new release.
+- `quic_dial` builds its rustls config with an explicit ring provider
+  instead of the `ClientConfig::builder()` / `ring::default_provider()`
+  calls rustls 0.23.48+ deprecates.
+
+### Restored
+
+- `[dev-dependencies]` and `examples/serve.rs`, which shadow3aaa's fork
+  had dropped for embedding in another workspace. The unit and
+  integration tests compile again.
+
+### Tests
+
+- Added `bug_*` unit tests that reproduce known defects and fail until
+  those are fixed (`cargo test --lib bug_`): `shutdown()` hanging when a
+  reactor misses the signal, keep-alive responses without a usable
+  Content-Length (204, HEAD, chunked) stalling the stream, chunk framing
+  forwarded as body bytes, and stale pooled sockets failing the next
+  request.
+
+### Inherited from shadow3aaa's fork
+
+- WebSocket `Connection` / `Upgrade` headers are re-synthesised after
+  the edge strips them.
+- Connect-request targets are parsed instead of sliced.
+- Response headers are written without an intermediate copy; unused RPC
+  scaffolding removed.
+- The nested `[workspace]` and the release profiles were removed.
+
 ## [0.3.1] — 2026-05-14
+
 
 ### Changed
 

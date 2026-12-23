@@ -1,10 +1,9 @@
 # cloudflare-quick-tunnel
 
-[![crates.io](https://img.shields.io/crates/v/cloudflare-quick-tunnel.svg)](https://crates.io/crates/cloudflare-quick-tunnel)
-[![docs.rs](https://img.shields.io/docsrs/cloudflare-quick-tunnel)](https://docs.rs/cloudflare-quick-tunnel)
-[![CI](https://github.com/lordmacu/cloudflare-quick-tunnel-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/lordmacu/cloudflare-quick-tunnel-rs/actions/workflows/ci.yml)
-[![license](https://img.shields.io/crates/l/cloudflare-quick-tunnel.svg)](https://github.com/lordmacu/cloudflare-quick-tunnel-rs#license)
+[![CI](https://github.com/Aloecraft-org/cloudflare-quick-tunnel-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/Aloecraft-org/cloudflare-quick-tunnel-rs/actions/workflows/ci.yml)
+[![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
 [![MSRV](https://img.shields.io/badge/MSRV-1.86-blue)](https://blog.rust-lang.org/2025/04/03/Rust-1.86.0)
+
 
 > Pure-Rust client for **Cloudflare quick tunnels**
 > (`https://*.trycloudflare.com`). Speaks QUIC + Cap'n Proto-RPC
@@ -15,19 +14,22 @@ Add to your project:
 
 ```toml
 [dependencies]
-cloudflare-quick-tunnel = "0.3"
+cloudflare-quick-tunnel = { git = "https://github.com/Aloecraft-org/cloudflare-quick-tunnel-rs" }
 ```
 
-> Built as part of **[Nexo](https://github.com/lordmacu/nexo-rs)** — a
-> Rust multi-agent framework for building autonomous WhatsApp / Telegram /
-> Email agents with a NATS event bus, pluggable LLMs (MiniMax, Claude,
-> OpenAI, DeepSeek), per-agent memory, MCP support, and a SaaS-grade
-> microapp framework. Nexo embeds this crate to expose its admin /
-> webhook / pairing endpoints over a public HTTPS URL with zero ops
-> overhead — and the result is a self-contained single binary that
-> runs the same way on a VPS, in Docker, in Termux, and (next) as a
-> Flutter Android FFI library. If that sounds useful, see the parent
-> project.
+This fork is not published to crates.io. The `cloudflare-quick-tunnel`
+crate there is the upstream release and does not include the changes
+made here.
+
+## Lineage
+
+This repository is a fork of
+[shadow3aaa/cloudflare-quick-tunnel-rs](https://github.com/shadow3aaa/cloudflare-quick-tunnel-rs),
+which is itself a fork of the original
+[lordmacu/cloudflare-quick-tunnel-rs](https://github.com/lordmacu/cloudflare-quick-tunnel-rs)
+by Cristian García, written as part of
+[Nexo](https://github.com/lordmacu/nexo-rs). See
+[`CHANGELOG.md`](./CHANGELOG.md) for what each fork changed.
 
 ## Status
 
