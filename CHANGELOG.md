@@ -29,14 +29,38 @@ on top of shadow3aaa's fork of lordmacu's 0.3.1.
   had dropped for embedding in another workspace. The unit and
   integration tests compile again.
 
+### Fixed
+
+- **`shutdown()` could hang forever.** The shutdown signal was a
+  `Notify`, which only wakes tasks already waiting on it, so a reactor
+  that was mid-connect (an HA leg still registering, or any leg
+  reconnecting) missed it. It is now a `watch` channel that stays set,
+  and shutdown also interrupts an in-flight connect instead of waiting
+  for it.
+- **Responses were only framed correctly with a `Content-Length`.**
+  On a keep-alive origin a 204, a 304, the answer to a `HEAD`, or a
+  chunked response stalled the stream until the origin timed the
+  connection out. Response bodies now end where HTTP says they do.
+- **Chunked responses were forwarded with their chunk framing.** The
+  body is now decoded and the `Transfer-Encoding` header dropped, as
+  cloudflared does. Chunked and bodiless responses also return their
+  socket to the keep-alive pool.
+- **A pooled socket the origin had closed failed the next request.**
+  The pool now discards idle sockets that were closed (or written to)
+  by the origin, and a bodiless request that still lands on a dead
+  pooled socket is replayed once on a fresh connection.
+
+### Added
+
+- `Pool::take_idle` and `Pool::connect`, the two halves of
+  `Pool::acquire`.
+
 ### Tests
 
-- Added `bug_*` unit tests that reproduce known defects and fail until
-  those are fixed (`cargo test --lib bug_`): `shutdown()` hanging when a
-  reactor misses the signal, keep-alive responses without a usable
-  Content-Length (204, HEAD, chunked) stalling the stream, chunk framing
-  forwarded as body bytes, and stale pooled sockets failing the next
-  request.
+- Regression tests for each fix above (the `bug_*` tests, plus cases
+  for chunk extensions and trailers, close-delimited bodies, the
+  stale-socket retry and a WebSocket upgrade). They drive the proxy
+  offline against a scripted local origin.
 
 ### Inherited from shadow3aaa's fork
 

@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use quinn::Endpoint;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -53,6 +53,24 @@ pub const MAX_HA_CONNECTIONS: u8 = 4;
 /// Crate version, baked into `ConnectionOptions.client.version`.
 pub const CLIENT_VERSION: &str = concat!("cloudflare-quick-tunnel/", env!("CARGO_PKG_VERSION"));
 
+/// Receiving end of the shutdown signal every reactor holds. The value
+/// is `None` while the tunnel should keep running and `Some(grace)` once
+/// shutdown has been requested, `grace` being the `unregisterConnection`
+/// budget.
+///
+/// A `watch` channel keeps the request visible to a reactor that was not
+/// waiting when it was made (mid-`connect_cycle`, say). The `Notify` this
+/// replaces only woke tasks already parked on it, so such a reactor
+/// missed the signal for good and `shutdown()` never returned.
+type ShutdownRx = watch::Receiver<Option<Duration>>;
+
+/// Resolve once shutdown has been requested, or the handle is gone.
+async fn shutdown_requested(shutdown: &mut ShutdownRx) {
+    // `Err` means the sender was dropped without sending, which only
+    // happens if the handle vanished; either way it is time to stop.
+    let _ = shutdown.wait_for(Option::is_some).await;
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TunnelMetrics {
     pub streams_total: u64,
@@ -69,11 +87,10 @@ pub struct QuickTunnelHandle {
     /// `bog01`). Additional HA connections may land in different
     /// POPs; their locations are logged but not surfaced here.
     pub location: String,
-    /// Fires the shutdown signal to every HA reactor at once.
-    /// `Notify` is shared across N reactors via `Arc`; we don't
-    /// use `oneshot` because we'd need one per reactor.
-    /// The duration is the `unregisterConnection` budget reactors honour.
-    shutdown: Arc<(tokio::sync::Notify, std::sync::Mutex<Duration>)>,
+    /// Fires the shutdown signal to every HA reactor at once; see
+    /// [`ShutdownRx`]. The duration is the `unregisterConnection`
+    /// budget reactors honour.
+    shutdown: watch::Sender<Option<Duration>>,
     reactors: Vec<tokio::task::JoinHandle<()>>,
     metrics_view: SupervisorMetrics,
     reconnects: Arc<std::sync::atomic::AtomicU64>,
@@ -93,8 +110,7 @@ impl QuickTunnelHandle {
     /// Signal every HA reactor to drain + unregister + close, then
     /// await them all.
     pub async fn shutdown_with(mut self, grace: Duration) -> Result<(), TunnelError> {
-        *self.shutdown.1.lock().unwrap_or_else(|e| e.into_inner()) = grace;
-        self.shutdown.0.notify_waiters();
+        self.shutdown.send_replace(Some(grace));
         for j in self.reactors.drain(..) {
             j.await
                 .map_err(|e| TunnelError::Internal(format!("reactor join: {e}")))?;
@@ -109,9 +125,16 @@ impl QuickTunnelHandle {
 
 impl Drop for QuickTunnelHandle {
     fn drop(&mut self) {
-        // Notify all reactors; the detached tasks wind down on
-        // their own. Drop is sync so we can't join them here.
-        self.shutdown.0.notify_waiters();
+        // Signal all reactors; the detached tasks wind down on
+        // their own. Drop is sync so we can't join them here. Leave
+        // the grace period alone if `shutdown_with` already set one.
+        self.shutdown.send_if_modified(|grace| {
+            let unset = grace.is_none();
+            if unset {
+                *grace = Some(DEFAULT_GRACE_PERIOD);
+            }
+            unset
+        });
     }
 }
 
@@ -198,10 +221,7 @@ impl QuickTunnelManager {
 
         let metrics = SupervisorMetrics::default();
         let reconnects = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let shutdown = Arc::new((
-            tokio::sync::Notify::new(),
-            std::sync::Mutex::new(DEFAULT_GRACE_PERIOD),
-        ));
+        let (shutdown, shutdown_rx) = watch::channel(None);
         // One TCP keep-alive pool shared by every HA reactor —
         // they all proxy to the same `127.0.0.1:<local_port>` so a
         // single LIFO cache of idle sockets serves the whole tunnel.
@@ -221,7 +241,7 @@ impl QuickTunnelManager {
             pool.clone(),
             conn0,
             control0,
-            shutdown.clone(),
+            shutdown_rx.clone(),
         )));
 
         // 4. Spawn the remaining HA reactors in background — each
@@ -233,11 +253,16 @@ impl QuickTunnelManager {
             let auth = auth.clone();
             let metrics = metrics.clone();
             let reconnects = reconnects.clone();
-            let shutdown = shutdown.clone();
+            let mut shutdown = shutdown_rx.clone();
             let pool = pool.clone();
             let local_port = self.local_port;
             reactors.push(tokio::spawn(async move {
-                match connect_cycle(&endpoint, &auth, tunnel_id, CLIENT_VERSION, idx, false).await {
+                let first = tokio::select! {
+                    biased;
+                    _ = shutdown_requested(&mut shutdown) => return,
+                    r = connect_cycle(&endpoint, &auth, tunnel_id, CLIENT_VERSION, idx, false) => r,
+                };
+                match first {
                     Ok((conn, control, location)) => {
                         info!(%location, conn_index = idx, "HA registration succeeded");
                         reactor_loop(
@@ -308,18 +333,16 @@ async fn reactor_loop(
     pool: Arc<Pool>,
     mut conn: quinn::Connection,
     mut control: ControlSession,
-    shutdown: Arc<(tokio::sync::Notify, std::sync::Mutex<Duration>)>,
+    mut shutdown: ShutdownRx,
 ) {
     debug!(conn_index, "reactor loop started");
     loop {
         // ── Supervise current connection ─────────────────────────────────────
         let (sup_tx, sup_rx) = oneshot::channel();
         let metrics_for_cycle = metrics.clone();
-        let shutdown_wait = shutdown.0.notified();
-        tokio::pin!(shutdown_wait);
         let exit = tokio::select! {
             biased;
-            _ = &mut shutdown_wait => {
+            _ = shutdown_requested(&mut shutdown) => {
                 // Caller wants us out. Forward to the supervisor
                 // so its accept loop sees the shutdown branch and
                 // closes the QUIC connection cleanly.
@@ -331,7 +354,7 @@ async fn reactor_loop(
 
         match exit {
             SupervisorExit::Shutdown => {
-                let grace = *shutdown.1.lock().unwrap_or_else(|e| e.into_inner());
+                let grace = shutdown.borrow().unwrap_or(DEFAULT_GRACE_PERIOD);
                 control.shutdown_graceful(grace).await;
                 debug!(conn_index, "reactor: clean shutdown");
                 return;
@@ -352,26 +375,30 @@ async fn reactor_loop(
                     }
                     let delay = backoff(attempt);
                     warn!(conn_index, attempt, ?delay, "reactor: scheduling reconnect");
-                    let shutdown_wait = shutdown.0.notified();
-                    tokio::pin!(shutdown_wait);
-                    tokio::select! {
+                    // Shutdown interrupts both the backoff sleep and an
+                    // in-flight reconnect; there is no registration to
+                    // unregister at this point, so just leave.
+                    let reconnect = async {
+                        tokio::time::sleep(delay).await;
+                        connect_cycle(
+                            &endpoint,
+                            &auth,
+                            tunnel_id,
+                            CLIENT_VERSION,
+                            conn_index,
+                            true,
+                        )
+                        .await
+                    };
+                    let result = tokio::select! {
                         biased;
-                        _ = shutdown_wait => {
-                            debug!(conn_index, "reactor: shutdown during reconnect backoff");
+                        _ = shutdown_requested(&mut shutdown) => {
+                            debug!(conn_index, "reactor: shutdown during reconnect");
                             return;
                         }
-                        _ = tokio::time::sleep(delay) => {}
-                    }
-                    match connect_cycle(
-                        &endpoint,
-                        &auth,
-                        tunnel_id,
-                        CLIENT_VERSION,
-                        conn_index,
-                        true,
-                    )
-                    .await
-                    {
+                        r = reconnect => r,
+                    };
+                    match result {
                         Ok((new_conn, new_control, new_loc)) => {
                             info!(conn_index, attempt, location = %new_loc, "reactor: reconnect succeeded");
                             reconnects.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -403,7 +430,7 @@ async fn reactor_loop_after_failure(
     metrics: SupervisorMetrics,
     reconnects: Arc<std::sync::atomic::AtomicU64>,
     pool: Arc<Pool>,
-    shutdown: Arc<(tokio::sync::Notify, std::sync::Mutex<Duration>)>,
+    mut shutdown: ShutdownRx,
 ) {
     let mut attempt = 0u32;
     loop {
@@ -422,29 +449,29 @@ async fn reactor_loop_after_failure(
             ?delay,
             "HA reactor: scheduling initial register retry"
         );
-        let shutdown_wait = shutdown.0.notified();
-        tokio::pin!(shutdown_wait);
-        tokio::select! {
-            biased;
-            _ = shutdown_wait => return,
-            _ = tokio::time::sleep(delay) => {}
-        }
         // First success of an HA leg's lifetime → replace_existing=false.
-        let result = connect_cycle(
-            &endpoint,
-            &auth,
-            tunnel_id,
-            CLIENT_VERSION,
-            conn_index,
-            false,
-        )
-        .await;
+        let register = async {
+            tokio::time::sleep(delay).await;
+            connect_cycle(
+                &endpoint,
+                &auth,
+                tunnel_id,
+                CLIENT_VERSION,
+                conn_index,
+                false,
+            )
+            .await
+        };
+        let result = tokio::select! {
+            biased;
+            _ = shutdown_requested(&mut shutdown) => return,
+            r = register => r,
+        };
         match result {
             Ok((conn, control, location)) => {
                 info!(conn_index, %location, "HA leg eventually registered after {attempt} retries");
                 // Hand off to the regular reactor for accept loop +
                 // future reconnects.
-                let shutdown = shutdown.clone();
                 reactor_loop(
                     local_port, endpoint, auth, tunnel_id, conn_index, metrics, reconnects, pool,
                     conn, control, shutdown,
@@ -478,14 +505,12 @@ mod tests {
         assert_eq!(backoff(20), Duration::from_secs(30));
     }
 
-    /// Known bug, FAILS on purpose until fixed (run with
-    /// `cargo test --lib bug_`).
-    ///
-    /// Shutdown is signalled with `Notify::notify_waiters()`, which only
-    /// wakes tasks that are already waiting. A reactor that is busy in
-    /// `connect_cycle` when the signal fires (an HA leg still doing its
-    /// first registration, or any leg mid-reconnect) never sees it, so
-    /// `shutdown()` waits on that reactor indefinitely.
+    /// Regression test: shutdown used to be signalled with
+    /// `Notify::notify_waiters()`, which only wakes tasks that are
+    /// already waiting. A reactor that was busy in `connect_cycle` when
+    /// the signal fired (an HA leg still doing its first registration,
+    /// or any leg mid-reconnect) never saw it, so `shutdown()` waited on
+    /// that reactor indefinitely.
     ///
     /// The 50ms sleep stands in for the in-flight `connect_cycle`; the
     /// clock is paused, so the test never touches the network: it is
@@ -493,10 +518,7 @@ mod tests {
     /// backoff would let it dial anything.
     #[tokio::test(start_paused = true)]
     async fn bug_shutdown_hangs_when_a_reactor_is_not_yet_waiting() {
-        let shutdown = Arc::new((
-            tokio::sync::Notify::new(),
-            std::sync::Mutex::new(DEFAULT_GRACE_PERIOD),
-        ));
+        let (shutdown, shutdown_rx) = watch::channel(None);
         let metrics = SupervisorMetrics::default();
         let reconnects = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let endpoint = build_endpoint().expect("endpoint");
@@ -506,7 +528,7 @@ mod tests {
         };
 
         let leg = tokio::spawn({
-            let shutdown = shutdown.clone();
+            let shutdown = shutdown_rx;
             let metrics = metrics.clone();
             let reconnects = reconnects.clone();
             async move {

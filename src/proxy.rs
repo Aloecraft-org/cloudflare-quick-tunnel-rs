@@ -4,24 +4,29 @@
 //!
 //! Two code paths share the same entry point:
 //!
-//! - **Pooled HTTP/1.1** — for plain requests where both sides
-//!   advertise `Content-Length` and no Upgrade / chunked / Connection:
-//!   close. Acquires a keep-alive socket from [`crate::pool::Pool`],
-//!   forwards Content-Length-bounded request and response bodies,
-//!   releases the socket back to the pool. Slashes per-request
-//!   socket connect cost.
+//! - **Pooled HTTP/1.1** — for plain requests with no Upgrade /
+//!   chunked request body / Connection: close. Acquires a keep-alive
+//!   socket from [`crate::pool::Pool`], forwards the request, then
+//!   forwards the response body according to its framing (see
+//!   [`BodyFraming`]) and releases the socket back to the pool when
+//!   the response ended on a clean message boundary. Slashes
+//!   per-request socket connect cost.
 //!
 //! - **Bidi-pump fallback** — WebSocket Upgrades (101 Switching
-//!   Protocols), Transfer-Encoding: chunked, and close-bound
-//!   responses run two concurrent byte pumps until either half
-//!   closes. The socket is dropped at the end; no pooling.
+//!   Protocols), chunked request bodies, and close-bound requests
+//!   run the two directions concurrently. The socket is dropped at
+//!   the end; no pooling.
+//!
+//! Either way the edge receives the response *payload*: chunked
+//! transfer coding is decoded here, as cloudflared's HTTP client does,
+//! because it is a property of the origin connection only.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures::{AsyncReadExt, AsyncWriteExt};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tracing::{debug, warn};
 
@@ -47,6 +52,9 @@ pub const LOCAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Hard cap on the response header section.
 const MAX_HEADER_BYTES: usize = 32 * 1024;
+
+/// Hard cap on one chunk-size line or trailer line of a chunked body.
+const MAX_CHUNK_LINE_BYTES: u64 = 8 * 1024;
 
 /// Drive one inbound request stream to completion. Reads the
 /// `ConnectRequest`, dispatches by type, writes the
@@ -145,9 +153,47 @@ struct ResponseShape {
 }
 
 impl ResponseShape {
+    /// Whether the origin intends to keep the connection usable for
+    /// another request once this response has been read in full.
     fn poolable(&self) -> bool {
-        self.content_length.is_some() && !self.is_chunked && !self.is_upgrade && !self.wants_close
+        !self.is_upgrade && !self.wants_close
     }
+}
+
+/// How the end of a response body is determined (RFC 9112 §6.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyFraming {
+    /// The response has no body, whatever its headers say: it answers
+    /// a `HEAD` request, or its status is 204 or 304.
+    Empty,
+    /// `Transfer-Encoding: chunked`; ends at the zero-length chunk.
+    Chunked,
+    /// Exactly `Content-Length` bytes.
+    Length(u64),
+    /// No framing information: the body runs until the origin closes
+    /// the connection. Also used once a connection has been upgraded,
+    /// when it is an opaque byte tunnel.
+    UntilClose,
+}
+
+fn response_framing(is_head: bool, status: u16, shape: &ResponseShape) -> BodyFraming {
+    if shape.is_upgrade {
+        BodyFraming::UntilClose
+    } else if is_head || status == 204 || status == 304 {
+        BodyFraming::Empty
+    } else if shape.is_chunked {
+        // Takes precedence over Content-Length when both are present.
+        BodyFraming::Chunked
+    } else if let Some(n) = shape.content_length {
+        BodyFraming::Length(n)
+    } else {
+        BodyFraming::UntilClose
+    }
+}
+
+fn is_head_request(req: &ConnectRequest) -> bool {
+    req.meta(HTTP_METHOD_KEY)
+        .is_some_and(|m| m.eq_ignore_ascii_case("HEAD"))
 }
 
 fn analyse_response(status: u16, headers: &[(String, String)]) -> ResponseShape {
@@ -195,48 +241,72 @@ where
     W: futures::io::AsyncWrite + Unpin,
 {
     let req_shape = analyse_request(&request);
+    let is_head = is_head_request(&request);
 
     // Acquire socket (pool hit or fresh connect).
-    let tcp = match tokio::time::timeout(LOCAL_CONNECT_TIMEOUT, pool.acquire()).await {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            warn!(error = %e, local_port, "TCP connect refused");
-            return write_error_response(&mut to_edge, 502, &format!("local connect: {e}")).await;
-        }
-        Err(_) => {
-            warn!(local_port, "TCP connect timed out");
-            return write_error_response(&mut to_edge, 504, "local connect timed out").await;
-        }
+    let (tcp, reused) = match pool.take_idle().await {
+        Some(tcp) => (tcp, true),
+        None => match connect_origin(&pool, &mut to_edge, local_port).await? {
+            Some(tcp) => (tcp, false),
+            None => return Ok(()),
+        },
     };
 
-    let (tcp_read, mut tcp_write) = tcp.into_split();
-
-    // Synthesise + write HTTP/1.1 request head.
+    // Synthesise the HTTP/1.1 request head.
     let head = build_request_head(&request, req_shape.poolable());
-    tcp_write
-        .write_all(head.as_bytes())
-        .await
-        .map_err(|e| TunnelError::Internal(format!("tcp write head: {e}")))?;
 
     if req_shape.poolable() {
         // ── Pooled framed path ──
         run_pooled(
-            req_shape, from_edge, to_edge, tcp_read, tcp_write, counters, &pool, local_port,
+            req_shape, is_head, &head, tcp, reused, from_edge, to_edge, counters, &pool, local_port,
         )
         .await
     } else {
         // ── Bidi pump fallback (WS / chunked / close-bound) ──
-        run_bidi(from_edge, to_edge, tcp_read, tcp_write, counters).await
+        let (tcp_read, mut tcp_write) = tcp.into_split();
+        tcp_write
+            .write_all(head.as_bytes())
+            .await
+            .map_err(|e| TunnelError::Internal(format!("tcp write head: {e}")))?;
+        run_bidi(is_head, from_edge, to_edge, tcp_read, tcp_write, counters).await
+    }
+}
+
+/// Open a fresh connection to the local origin. On failure the matching
+/// error response has already been written to the edge and `None` is
+/// returned, so the caller just stops.
+async fn connect_origin<W>(
+    pool: &Pool,
+    to_edge: &mut W,
+    local_port: u16,
+) -> Result<Option<TcpStream>, TunnelError>
+where
+    W: futures::io::AsyncWrite + Unpin,
+{
+    match tokio::time::timeout(LOCAL_CONNECT_TIMEOUT, pool.connect()).await {
+        Ok(Ok(tcp)) => Ok(Some(tcp)),
+        Ok(Err(e)) => {
+            warn!(error = %e, local_port, "TCP connect refused");
+            write_error_response(to_edge, 502, &format!("local connect: {e}")).await?;
+            Ok(None)
+        }
+        Err(_) => {
+            warn!(local_port, "TCP connect timed out");
+            write_error_response(to_edge, 504, "local connect timed out").await?;
+            Ok(None)
+        }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn run_pooled<R, W>(
     req_shape: RequestShape,
+    is_head: bool,
+    head: &str,
+    mut tcp: TcpStream,
+    reused: bool,
     mut from_edge: R,
     mut to_edge: W,
-    mut tcp_read: tokio::net::tcp::OwnedReadHalf,
-    mut tcp_write: tokio::net::tcp::OwnedWriteHalf,
     counters: StreamCounters,
     pool: &Pool,
     local_port: u16,
@@ -245,75 +315,149 @@ where
     R: futures::io::AsyncRead + Unpin,
     W: futures::io::AsyncWrite + Unpin,
 {
-    let in_counter = counters.bytes_in.clone();
-    let out_counter = counters.bytes_out.clone();
-
-    // 1. Forward request body bytes. Bound by Content-Length if
-    //    present; otherwise zero bytes (GET-style).
-    if let Some(n) = req_shape.content_length {
-        if n > 0 {
-            pump_n_futures_to_tokio(&mut from_edge, &mut tcp_write, n, &in_counter).await?;
+    // 1. Send the request and read the response head. The socket is
+    //    never shut down for writing: it has to stay usable for the
+    //    next request from the pool.
+    //
+    //    A pooled socket can die between the pool's liveness check and
+    //    our write (the origin timing out an idle connection is the
+    //    usual cause). If it yields no response at all and the request
+    //    has no body we would have to replay, try once more on a fresh
+    //    connection.
+    let body_len = req_shape.content_length.unwrap_or(0);
+    let mut may_retry = reused && body_len == 0;
+    let (status, headers, leftover) = loop {
+        let attempt =
+            send_request(&mut tcp, head, body_len, &mut from_edge, &counters.bytes_in).await;
+        match attempt {
+            Ok(response) => break response,
+            Err(e) if may_retry && e.no_response => {
+                debug!(error = %e.error, "pooled origin socket was dead; retrying on a fresh one");
+                may_retry = false;
+                tcp = match connect_origin(pool, &mut to_edge, local_port).await? {
+                    Some(tcp) => tcp,
+                    None => return Ok(()),
+                };
+            }
+            Err(e) => return Err(e.error),
         }
-    }
-    // Crucially: do NOT shutdown tcp_write. We want the socket to
-    // stay available for the next request from the pool.
-
-    // 2. Read response head off TCP.
-    let (status, headers, leftover) = read_http_response_head(&mut tcp_read).await?;
+    };
     debug!(status, header_count = headers.len(), "origin response");
     let resp_shape = analyse_response(status, &headers);
+    let framing = response_framing(is_head, status, &resp_shape);
 
-    // 3. Echo status + headers back to edge.
+    // 2. Echo status + headers back to edge.
+    let headers = headers_for_edge(headers, framing);
     write_origin_response(&mut to_edge, status, &headers).await?;
 
-    // 4. Flush any header-over-read bytes (start of body) first.
-    if !leftover.is_empty() {
-        to_edge
-            .write_all(&leftover)
-            .await
-            .map_err(|e| TunnelError::Internal(format!("write leftover body: {e}")))?;
-        out_counter.fetch_add(leftover.len() as u64, Ordering::Relaxed);
-    }
+    // 3. Forward the body. A body that runs until the origin closes
+    //    can end in a reset rather than a clean EOF; that still ends
+    //    the response, so it is not treated as a failure.
+    let on_boundary = match forward_response_body(
+        &mut tcp,
+        leftover,
+        framing,
+        &mut to_edge,
+        &counters.bytes_out,
+    )
+    .await
+    {
+        Ok(on_boundary) => on_boundary,
+        Err(_) if framing == BodyFraming::UntilClose => false,
+        Err(e) => return Err(e),
+    };
+    to_edge
+        .close()
+        .await
+        .map_err(|e| TunnelError::Internal(format!("close to_edge: {e}")))?;
 
-    if let Some(total) = resp_shape.content_length.filter(|_| resp_shape.poolable()) {
-        // 5a. Read exactly Content-Length bytes (minus what was in
-        //     `leftover`) and forward. Then release socket.
-        let remaining = total.saturating_sub(leftover.len() as u64);
-        if remaining > 0 {
-            pump_n_tokio_to_futures(&mut tcp_read, &mut to_edge, remaining, &out_counter).await?;
-        }
-        to_edge
-            .close()
-            .await
-            .map_err(|e| TunnelError::Internal(format!("close to_edge: {e}")))?;
-
-        // Reunite the halves to release the whole stream back to
-        // the pool. quinn / tokio give us `OwnedReadHalf` +
-        // `OwnedWriteHalf`; `reunite` returns the original socket.
-        match tcp_read.reunite(tcp_write) {
-            Ok(socket) => pool.release(socket).await,
-            Err(e) => {
-                warn!(error = %e, "tcp halves did not reunite; dropping socket");
-            }
-        }
-        let _ = local_port; // touched to keep the param live for logs in future
-        Ok(())
-    } else {
-        // 5b. Response wasn't poolable after all (no Content-Length,
-        //     or Upgrade, or chunked, or Connection: close). Fall
-        //     through to drain-until-EOF + drop the socket.
-        pump_tokio_to_futures_counted(&mut tcp_read, &mut to_edge, &out_counter)
-            .await
-            .ok();
-        to_edge
-            .close()
-            .await
-            .map_err(|e| TunnelError::Internal(format!("close to_edge: {e}")))?;
-        Ok(())
+    // 4. Keep the socket only if the origin is willing and we stopped
+    //    exactly at the end of the response.
+    if on_boundary && resp_shape.poolable() {
+        pool.release(tcp).await;
     }
+    Ok(())
+}
+
+/// Write the request head plus `body_len` body bytes from the edge to
+/// the origin, then read the response head.
+async fn send_request<R>(
+    tcp: &mut TcpStream,
+    head: &str,
+    body_len: u64,
+    from_edge: &mut R,
+    in_counter: &AtomicU64,
+) -> Result<ResponseHead, HeadError>
+where
+    R: futures::io::AsyncRead + Unpin,
+{
+    if let Err(e) = tcp.write_all(head.as_bytes()).await {
+        return Err(HeadError {
+            error: TunnelError::Internal(format!("tcp write head: {e}")),
+            no_response: true,
+        });
+    }
+    if body_len > 0 {
+        pump_n_futures_to_tokio(from_edge, tcp, body_len, in_counter)
+            .await
+            .map_err(HeadError::from)?;
+    }
+    read_http_response_head(tcp).await
+}
+
+/// Drop the headers that describe framing we undo before forwarding.
+fn headers_for_edge(headers: Vec<(String, String)>, framing: BodyFraming) -> Vec<(String, String)> {
+    if framing != BodyFraming::Chunked {
+        return headers;
+    }
+    headers
+        .into_iter()
+        .filter(|(name, _)| !name.eq_ignore_ascii_case("transfer-encoding"))
+        .collect()
+}
+
+/// Forward a response body from the origin to the edge according to
+/// `framing`. `leftover` holds the bytes that were read past the end
+/// of the response head.
+///
+/// Returns whether the origin connection was left exactly on a message
+/// boundary, i.e. the whole body was consumed and nothing else has
+/// been read from the socket.
+async fn forward_response_body<R, W>(
+    origin: &mut R,
+    leftover: Vec<u8>,
+    framing: BodyFraming,
+    to_edge: &mut W,
+    out_counter: &AtomicU64,
+) -> Result<bool, TunnelError>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: futures::io::AsyncWrite + Unpin,
+{
+    let leftover_len = leftover.len() as u64;
+    let mut reader = tokio::io::BufReader::new(tokio::io::AsyncReadExt::chain(
+        std::io::Cursor::new(leftover),
+        origin,
+    ));
+    match framing {
+        BodyFraming::Empty => {}
+        BodyFraming::Length(n) => {
+            pump_n_tokio_to_futures(&mut reader, to_edge, n, out_counter).await?;
+        }
+        BodyFraming::Chunked => {
+            pump_chunked_tokio_to_futures(&mut reader, to_edge, out_counter).await?;
+        }
+        BodyFraming::UntilClose => {
+            pump_tokio_to_futures_counted(&mut reader, to_edge, out_counter).await?;
+            return Ok(false);
+        }
+    }
+    let (leftover, _) = reader.get_ref().get_ref();
+    Ok(reader.buffer().is_empty() && leftover.position() == leftover_len)
 }
 
 async fn run_bidi<R, W>(
+    is_head: bool,
     mut from_edge: R,
     mut to_edge: W,
     mut tcp_read: tokio::net::tcp::OwnedReadHalf,
@@ -324,10 +468,11 @@ where
     R: futures::io::AsyncRead + Unpin,
     W: futures::io::AsyncWrite + Unpin,
 {
-    // Two concurrent halves; each terminates when its source EOFs.
-    // Used for WebSocket Upgrades (where both directions flow
-    // indefinitely) and for non-pool-friendly HTTP (chunked /
-    // close-bound).
+    // Two concurrent halves. The request half terminates when the edge
+    // EOFs; the response half when the response body ends (for an
+    // upgraded connection, when the origin closes). Used for WebSocket
+    // Upgrades (where both directions flow indefinitely) and for
+    // non-pool-friendly HTTP (chunked request body / close-bound).
     let in_counter = counters.bytes_in.clone();
     let out_counter = counters.bytes_out.clone();
     let edge_to_local = async {
@@ -342,15 +487,13 @@ where
             header_count = headers.len(),
             "origin response (bidi)"
         );
+        let resp_shape = analyse_response(status, &headers);
+        let framing = response_framing(is_head, status, &resp_shape);
+        let headers = headers_for_edge(headers, framing);
         write_origin_response(&mut to_edge, status, &headers).await?;
-        if !leftover.is_empty() {
-            to_edge
-                .write_all(&leftover)
-                .await
-                .map_err(|e| TunnelError::Internal(format!("write leftover body: {e}")))?;
-            out_counter.fetch_add(leftover.len() as u64, Ordering::Relaxed);
-        }
-        pump_tokio_to_futures_counted(&mut tcp_read, &mut to_edge, &out_counter).await
+        forward_response_body(&mut tcp_read, leftover, framing, &mut to_edge, &out_counter)
+            .await
+            .map(|_| ())
     };
 
     let (_, response_result) = tokio::join!(edge_to_local, local_to_edge);
@@ -539,26 +682,62 @@ where
     Ok(())
 }
 
+/// Status, headers, and any bytes read past the end of the head.
+type ResponseHead = (u16, Vec<(String, String)>, Vec<u8>);
+
+/// Why a response head could not be obtained.
+struct HeadError {
+    error: TunnelError,
+    /// The connection failed before a single response byte arrived.
+    /// On a reused keep-alive socket that almost always means the
+    /// origin had already closed it.
+    no_response: bool,
+}
+
+impl From<TunnelError> for HeadError {
+    fn from(error: TunnelError) -> Self {
+        Self {
+            error,
+            no_response: false,
+        }
+    }
+}
+
+impl From<HeadError> for TunnelError {
+    fn from(e: HeadError) -> Self {
+        e.error
+    }
+}
+
 async fn read_http_response_head(
     tcp: &mut (impl tokio::io::AsyncRead + Unpin),
-) -> Result<(u16, Vec<(String, String)>, Vec<u8>), TunnelError> {
+) -> Result<ResponseHead, HeadError> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 2048];
     loop {
-        let n = tcp
-            .read(&mut tmp)
-            .await
-            .map_err(|e| TunnelError::Internal(format!("tcp read head: {e}")))?;
+        let n = match tcp.read(&mut tmp).await {
+            Ok(n) => n,
+            Err(e) => {
+                return Err(HeadError {
+                    error: TunnelError::Internal(format!("tcp read head: {e}")),
+                    no_response: buf.is_empty(),
+                })
+            }
+        };
         if n == 0 {
-            return Err(TunnelError::Internal(
-                "local origin closed before sending response head".into(),
-            ));
+            return Err(HeadError {
+                error: TunnelError::Internal(
+                    "local origin closed before sending response head".into(),
+                ),
+                no_response: buf.is_empty(),
+            });
         }
         buf.extend_from_slice(&tmp[..n]);
         if buf.len() > MAX_HEADER_BYTES {
             return Err(TunnelError::Internal(format!(
                 "response header exceeds {MAX_HEADER_BYTES} bytes"
-            )));
+            ))
+            .into());
         }
         let mut headers = [httparse::EMPTY_HEADER; 64];
         let mut resp = httparse::Response::new(&mut headers);
@@ -730,6 +909,63 @@ where
     Ok(())
 }
 
+/// Decode a `Transfer-Encoding: chunked` body from the origin and
+/// forward its payload to the edge. Stops after the terminating
+/// zero-length chunk and its (discarded) trailer section, leaving the
+/// source positioned at the end of the response.
+async fn pump_chunked_tokio_to_futures<R, W>(
+    src: &mut R,
+    dst: &mut W,
+    counter: &AtomicU64,
+) -> Result<(), TunnelError>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    W: futures::io::AsyncWrite + Unpin,
+{
+    loop {
+        let line = read_chunk_line(src).await?;
+        // `<hex size>[;extension…]`
+        let size = line.split(';').next().unwrap_or("").trim();
+        let size = u64::from_str_radix(size, 16)
+            .map_err(|_| TunnelError::Internal(format!("bad chunk size line: {line:?}")))?;
+        if size == 0 {
+            break;
+        }
+        pump_n_tokio_to_futures(src, dst, size, counter).await?;
+        if !read_chunk_line(src).await?.is_empty() {
+            return Err(TunnelError::Internal(
+                "chunk data not followed by CRLF".into(),
+            ));
+        }
+    }
+    // Trailer section: zero or more header lines, then an empty line.
+    while !read_chunk_line(src).await?.is_empty() {}
+    Ok(())
+}
+
+/// Read one CRLF-terminated line of chunked framing, without the
+/// line ending.
+async fn read_chunk_line<R>(src: &mut R) -> Result<String, TunnelError>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    let mut line = Vec::new();
+    src.take(MAX_CHUNK_LINE_BYTES)
+        .read_until(b'\n', &mut line)
+        .await
+        .map_err(|e| TunnelError::Internal(format!("read chunk line: {e}")))?;
+    if line.pop() != Some(b'\n') {
+        return Err(TunnelError::Internal(
+            "chunked body ended or overflowed inside a framing line".into(),
+        ));
+    }
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    String::from_utf8(line)
+        .map_err(|_| TunnelError::Internal("chunk framing line is not UTF-8".into()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -841,12 +1077,12 @@ mod tests {
         assert!(!s.poolable());
     }
 
-    // ── Known-bug reproductions ─────────────────────────────────────────────
+    // ── Regression tests ────────────────────────────────────────────────────
     //
-    // Every `bug_*` test below FAILS on purpose: each one pins down a
-    // defect in the keep-alive path and goes green once it is fixed.
-    // They drive `proxy_http` against a scripted TCP origin on
-    // 127.0.0.1, with an in-memory buffer standing in for the edge.
+    // Each `bug_*` test below pins down a defect the keep-alive path
+    // used to have; the doc comments describe the old behaviour. They
+    // drive `proxy_http` against a scripted TCP origin on 127.0.0.1,
+    // with an in-memory buffer standing in for the edge.
     // Run just these with `cargo test --lib bug_`.
 
     use tokio::net::TcpListener;
@@ -904,6 +1140,8 @@ mod tests {
     /// What the proxy wrote towards the edge for one request.
     struct EdgeOutput {
         status: u16,
+        /// Lower-cased names of the response headers sent to the edge.
+        header_names: Vec<String>,
         body: Vec<u8>,
     }
 
@@ -945,14 +1183,18 @@ mod tests {
         let root: crate::quic_metadata_protocol_capnp::connect_response::Reader =
             msg.get_root().expect("ConnectResponse root");
         let mut status = None;
+        let mut header_names = Vec::new();
         for m in root.get_metadata().expect("metadata").iter() {
             let key = m.get_key().unwrap().to_string().unwrap();
             if key == HTTP_STATUS_KEY {
                 status = m.get_val().unwrap().to_string().unwrap().parse().ok();
+            } else if let Some(name) = key.strip_prefix(HTTP_HEADER_PREFIX) {
+                header_names.push(name.to_ascii_lowercase());
             }
         }
         EdgeOutput {
             status: status.expect("HttpStatus metadata entry"),
+            header_names,
             body: rest.to_vec(),
         }
     }
@@ -1041,5 +1283,157 @@ mod tests {
             .expect("second request, after the origin closed the pooled socket");
         assert_eq!(second.status, 200);
         assert_eq!(second.body, b"ok");
+    }
+
+    /// Chunk extensions and trailers are framing, not payload. The
+    /// `Transfer-Encoding` header goes with them, and since the body
+    /// ended on a message boundary the socket is kept for reuse.
+    #[tokio::test]
+    async fn chunked_response_is_decoded_and_its_socket_reused() {
+        let port = spawn_origin(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n\
+              3;ext=1\r\nfoo\r\nA\r\n0123456789\r\n0\r\nX-Trailer: 1\r\n\r\n",
+            false,
+        )
+        .await;
+        let pool = Arc::new(Pool::new(port));
+        let out = proxy_once(&pool, port, "GET")
+            .await
+            .expect("chunked response");
+        assert_eq!(String::from_utf8_lossy(&out.body), "foo0123456789");
+        assert_eq!(out.header_names, ["content-type"]);
+        assert!(pool.take_idle().await.is_some(), "socket was not pooled");
+    }
+
+    /// A response delimited by the origin closing the connection is
+    /// forwarded whole, and its socket is not offered for reuse.
+    #[tokio::test]
+    async fn close_delimited_response_is_forwarded_and_not_pooled() {
+        let port = spawn_origin(b"HTTP/1.1 200 OK\r\n\r\nuntil close", true).await;
+        let pool = Arc::new(Pool::new(port));
+        let out = proxy_once(&pool, port, "GET")
+            .await
+            .expect("close-delimited response");
+        assert_eq!(out.body, b"until close");
+        assert!(pool.take_idle().await.is_none(), "socket was pooled");
+    }
+
+    /// Listener whose connections are closed as soon as they are
+    /// accepted, plus a client socket connected to it: a stand-in for
+    /// a pooled socket the origin dropped after the liveness check.
+    async fn dead_socket() -> TcpStream {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let _ = listener.accept().await;
+            }
+        });
+        let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tcp
+    }
+
+    /// Drive `run_pooled` with a dead socket and a pool that points
+    /// at a healthy origin.
+    async fn run_pooled_on_dead_socket(reused: bool) -> Result<EdgeOutput, TunnelError> {
+        let port = spawn_origin(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", false).await;
+        let pool = Pool::new(port);
+        let request = bodiless_request("GET");
+        let mut out: Vec<u8> = Vec::new();
+        run_pooled(
+            analyse_request(&request),
+            false,
+            &build_request_head(&request, true),
+            dead_socket().await,
+            reused,
+            futures::io::Cursor::new(Vec::<u8>::new()),
+            &mut out,
+            StreamCounters::default(),
+            &pool,
+            port,
+        )
+        .await?;
+        Ok(decode_edge_output(&out))
+    }
+
+    /// The pool's liveness check cannot see a socket that dies after
+    /// it was handed out. A bodiless request on such a socket is
+    /// replayed once on a fresh connection.
+    #[tokio::test]
+    async fn dead_reused_socket_is_retried_on_a_fresh_connection() {
+        let out = run_pooled_on_dead_socket(true).await.expect("retried");
+        assert_eq!(out.status, 200);
+        assert_eq!(out.body, b"ok");
+    }
+
+    /// A connection we just opened that dies is a real origin failure,
+    /// not a stale keep-alive socket, so it is reported, not retried.
+    #[tokio::test]
+    async fn dead_fresh_socket_is_not_retried() {
+        assert!(run_pooled_on_dead_socket(false).await.is_err());
+    }
+
+    /// After a 101 the connection is an opaque tunnel: bytes flow both
+    /// ways untouched until the peers close.
+    #[tokio::test]
+    async fn websocket_upgrade_tunnels_bytes_both_ways() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut seen = Vec::new();
+            let mut tmp = [0u8; 1024];
+            let head_end = loop {
+                if let Some(at) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break at + 4;
+                }
+                let n = sock.read(&mut tmp).await.unwrap();
+                seen.extend_from_slice(&tmp[..n]);
+            };
+            let head = String::from_utf8_lossy(&seen[..head_end]).to_ascii_lowercase();
+            assert!(head.contains("upgrade: websocket"), "no upgrade header");
+            sock.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            // Echo the client's 4-byte message, which may have arrived
+            // in the same read as the request head.
+            while seen.len() < head_end + 4 {
+                let n = sock.read(&mut tmp).await.unwrap();
+                assert_ne!(n, 0, "client closed before sending its message");
+                seen.extend_from_slice(&tmp[..n]);
+            }
+            sock.write_all(b"got ").await.unwrap();
+            sock.write_all(&seen[head_end..head_end + 4]).await.unwrap();
+        });
+
+        let request = ConnectRequest {
+            dest: "https://abc.trycloudflare.com/ws".into(),
+            conn_type: ConnectionType::Websocket,
+            metadata: vec![
+                (HTTP_METHOD_KEY.into(), "GET".into()),
+                (HTTP_HOST_KEY.into(), "abc.trycloudflare.com".into()),
+            ],
+        };
+        let mut out: Vec<u8> = Vec::new();
+        tokio::time::timeout(
+            HANG_DEADLINE,
+            proxy_http(
+                port,
+                request,
+                futures::io::Cursor::new(b"ping".to_vec()),
+                &mut out,
+                StreamCounters::default(),
+                Arc::new(Pool::new(port)),
+            ),
+        )
+        .await
+        .expect("tunnel finished")
+        .expect("tunnel ok");
+        let out = decode_edge_output(&out);
+        assert_eq!(out.status, 101);
+        assert_eq!(out.body, b"got ping");
     }
 }

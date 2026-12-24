@@ -49,25 +49,38 @@ impl Pool {
         }
     }
 
-    /// Acquire a socket: pop a fresh idle entry if available,
+    /// Acquire a socket: pop a usable idle entry if available,
     /// otherwise open a new TCP connection.
     pub async fn acquire(&self) -> std::io::Result<TcpStream> {
-        // Drain stale entries up-front so callers never see a
-        // stream older than `idle_ttl`. Locking inside the loop
-        // gives the reaper write-access without blocking other
-        // acquires for the connect path.
-        {
-            let mut g = self.idle.lock().await;
-            while let Some(entry) = g.last() {
-                if entry.released_at.elapsed() <= self.idle_ttl {
-                    let entry = g.pop().expect("checked not-empty");
-                    trace!(port = self.port, pool_size = g.len(), "pool hit");
-                    return Ok(entry.stream);
-                }
-                g.pop();
-            }
+        if let Some(stream) = self.take_idle().await {
+            return Ok(stream);
         }
         trace!(port = self.port, "pool miss; opening fresh TCP");
+        self.connect().await
+    }
+
+    /// Pop the most recently released idle socket that is still
+    /// usable, or `None` if there is none. Entries older than
+    /// `idle_ttl`, and entries the origin has closed (or written to)
+    /// while they sat idle, are dropped on the way.
+    pub async fn take_idle(&self) -> Option<TcpStream> {
+        let mut g = self.idle.lock().await;
+        while let Some(entry) = g.pop() {
+            if entry.released_at.elapsed() > self.idle_ttl {
+                continue;
+            }
+            if !is_quiet_and_open(&entry.stream) {
+                trace!(port = self.port, "dropping idle socket the origin closed");
+                continue;
+            }
+            trace!(port = self.port, pool_size = g.len(), "pool hit");
+            return Some(entry.stream);
+        }
+        None
+    }
+
+    /// Open a new TCP connection to the origin, bypassing the idle list.
+    pub async fn connect(&self) -> std::io::Result<TcpStream> {
         TcpStream::connect(("127.0.0.1", self.port)).await
     }
 
@@ -86,10 +99,23 @@ impl Pool {
     }
 }
 
+/// Whether an idle socket can carry another request. An idle HTTP/1.1
+/// keep-alive connection has nothing to read, so a non-blocking read
+/// must report "would block". Reading EOF means the origin closed it
+/// (servers routinely time out idle connections); reading bytes means
+/// the origin sent something unsolicited, such as a `408` before
+/// closing, which would be mistaken for the next response.
+fn is_quiet_and_open(stream: &TcpStream) -> bool {
+    let mut probe = [0u8; 1];
+    matches!(
+        stream.try_read(&mut probe),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
 
     /// Pool hits should reuse the same socket.
@@ -97,12 +123,13 @@ mod tests {
     async fn acquire_after_release_returns_same_stream() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        // The origin keeps every accepted connection open and silent,
+        // as an idle keep-alive server does.
         tokio::spawn(async move {
+            let mut held = Vec::new();
             loop {
-                let (mut s, _) = listener.accept().await.unwrap();
-                tokio::spawn(async move {
-                    let _ = s.write_all(b"ping").await;
-                });
+                let (s, _) = listener.accept().await.unwrap();
+                held.push(s);
             }
         });
 
@@ -113,6 +140,31 @@ mod tests {
 
         let s2 = pool.acquire().await.unwrap();
         assert_eq!(s2.local_addr().unwrap(), s1_local, "should reuse socket");
+    }
+
+    /// A socket the origin closed while it sat idle must not be handed
+    /// out again.
+    #[tokio::test]
+    async fn pool_discards_socket_closed_by_origin() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // The origin closes every connection as soon as it accepts it.
+        tokio::spawn(async move {
+            loop {
+                let _ = listener.accept().await;
+            }
+        });
+        let pool = Pool::new(port);
+
+        let s1 = pool.acquire().await.unwrap();
+        let s1_local = s1.local_addr().unwrap();
+        pool.release(s1).await;
+
+        // Give the origin's close time to arrive.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(pool.take_idle().await.is_none(), "dead socket handed out");
+        let s2 = pool.acquire().await.unwrap();
+        assert_ne!(s2.local_addr().unwrap(), s1_local);
     }
 
     #[tokio::test]
