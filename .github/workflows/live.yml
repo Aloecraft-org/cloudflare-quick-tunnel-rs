@@ -1,0 +1,29 @@
+name: Live tests
+
+# Runs the tests that talk to Cloudflare's real edge: they provision
+# anonymous quick tunnels and fetch through them from the public
+# internet. Manual only (Actions tab → "Live tests" → "Run workflow"),
+# so pushes and pull requests never depend on Cloudflare being
+# reachable or on the quick-tunnel rate limit.
+on:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  live:
+    name: live tests against the Cloudflare edge
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # `--ignored` selects exactly the live tests: every one of them
+      # is `#[ignore]` and additionally gated on CFQT_LIVE_TESTS.
+      # One at a time, so tunnels are not provisioned concurrently.
+      - name: cargo test (live)
+        env:
+          CFQT_LIVE_TESTS: "1"
+        run: cargo test --locked --lib --tests -- --ignored --nocapture --test-threads=1
