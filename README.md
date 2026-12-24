@@ -13,7 +13,7 @@ Add to your project:
 
 ```toml
 [dependencies]
-cloudflare-quick-tunnel = { git = "https://github.com/Aloecraft-org/cloudflare-quick-tunnel-rs" }
+cloudflare-quick-tunnel = { git = "https://github.com/Aloecraft-org/cloudflare-quick-tunnel-rs", tag = "v0.4.0" }
 ```
 
 This fork is not published to crates.io. The `cloudflare-quick-tunnel`
@@ -65,8 +65,8 @@ subprocess and scrape its stderr. That works on every platform
 
 - inflates packaged binaries by ~30 MB,
 - adds an auto-download step on first run (supply-chain surface),
-- blocks pure-Rust targets — Flutter/Android FFI, WASM, anywhere
-  without a Go runtime,
+- is awkward to embed — Flutter/Android/iOS FFI, static musl
+  builds, anywhere a second Go binary cannot ride along,
 - depends on Cloudflare's GitHub release URL layout staying stable.
 
 `cloudflare-quick-tunnel` speaks the same protocol natively. The host
@@ -76,12 +76,34 @@ application stays a single self-contained Rust binary.
 
 - ✅ Quick tunnels (`https://*.trycloudflare.com`) — anonymous,
   rate-limited, perfect for dev + webhook receivers.
-- ✅ HTTP/1.1 + HTTP/2 inbound proxy to a local TCP listener.
+- ✅ HTTP proxy to a local TCP listener on `127.0.0.1`, including
+  WebSocket upgrades. Visitors reach Cloudflare over whatever HTTP
+  version they like; the local origin is always spoken to over
+  HTTP/1.1.
 - ❌ Named tunnels (require CF account + API token).
 - ❌ Argo Smart Routing.
 - ❌ UDP/ICMP proxy (`datagram v2` / `v3`). Only `cloudflared access`
   and WARP use those.
 - ❌ WARP integration.
+- ❌ WebAssembly. The crate needs UDP and TCP sockets, DNS lookups
+  and an OS thread, so it does not build for
+  `wasm32-unknown-unknown` and cannot run in a browser.
+
+## Known issues
+
+- **A connection that cannot reconnect gives up silently.** After 10
+  failed attempts in a row (about 90 seconds) it stops trying and
+  nothing reports it. If both connections do, the tunnel is dead
+  while the handle still looks healthy.
+- **`shutdown()` does not wait for requests in flight.** It tells the
+  edge to stop routing, then closes the connections; a response that
+  is still being sent is cut off.
+- **The origin is fixed to `127.0.0.1:<port>`**, and there is no
+  timeout on how long it may take to start answering a request.
+- **Chunked request bodies and interim `1xx` responses are
+  untested** and may not be handled correctly.
+
+More detail is in [`docs/status.md`](docs/status.md).
 
 ## Quick start
 

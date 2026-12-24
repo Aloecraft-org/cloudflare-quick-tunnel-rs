@@ -6,9 +6,12 @@ versions follow [SemVer](https://semver.org/).
 
 ## [Unreleased]
 
-Changes made in the
+## [0.4.0] — 2026-12-24
+
+First release of the
 [Aloecraft-org fork](https://github.com/Aloecraft-org/cloudflare-quick-tunnel-rs),
-on top of shadow3aaa's fork of lordmacu's 0.3.1.
+on top of shadow3aaa's fork of lordmacu's 0.3.1. Released as a git
+tag only; it is not published to crates.io.
 
 ### Changed
 
@@ -37,6 +40,12 @@ on top of shadow3aaa's fork of lordmacu's 0.3.1.
   reconnecting) missed it. It is now a `watch` channel that stays set,
   and shutdown also interrupts an in-flight connect instead of waiting
   for it.
+- **`shutdown()` always took the full grace period (30 seconds by
+  default) and never unregistered.** The `unregisterConnection` call
+  was queued but the RPC system that sends it was no longer being
+  run, so the edge was not told and the wait simply timed out.
+  Shutdown now completes as soon as the edge acknowledges, and the
+  QUIC connection is closed afterwards with an application code.
 - **Responses were only framed correctly with a `Content-Length`.**
   On a keep-alive origin a 204, a 304, the answer to a `HEAD`, or a
   chunked response stalled the stream until the origin timed the
@@ -64,6 +73,16 @@ on top of shadow3aaa's fork of lordmacu's 0.3.1.
 - A live test that serves a chunked, keep-alive response through a
   real tunnel, and a manually triggered "Live tests" workflow that
   runs every live test on a GitHub runner.
+- An offline test of graceful unregister against a fake edge. The
+  live tests now also fail if `shutdown()` is slow.
+- CI builds the documentation with warnings denied and runs the
+  offline tests under `tests/`.
+
+### Documentation
+
+- The README no longer claims WebAssembly support or an HTTP/2
+  origin proxy, and lists the known issues. `docs/status.md` is
+  brought up to date.
 
 ### Inherited from shadow3aaa's fork
 

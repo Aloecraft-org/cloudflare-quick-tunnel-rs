@@ -338,28 +338,31 @@ async fn reactor_loop(
     debug!(conn_index, "reactor loop started");
     loop {
         // ── Supervise current connection ─────────────────────────────────────
-        let (sup_tx, sup_rx) = oneshot::channel();
+        // The supervisor's own shutdown channel is held open and never
+        // fired: it would close the connection straight away, and the
+        // connection has to outlive the unregister call below.
+        let (_sup_tx, sup_rx) = oneshot::channel();
         let metrics_for_cycle = metrics.clone();
+        let closer = conn.clone();
         let exit = tokio::select! {
             biased;
-            _ = shutdown_requested(&mut shutdown) => {
-                // Caller wants us out. Forward to the supervisor
-                // so its accept loop sees the shutdown branch and
-                // closes the QUIC connection cleanly.
-                let _ = sup_tx.send(());
-                SupervisorExit::Shutdown
-            }
+            _ = shutdown_requested(&mut shutdown) => SupervisorExit::Shutdown,
             exit = supervisor::run(conn, local_port, metrics_for_cycle, pool.clone(), sup_rx) => exit,
         };
 
         match exit {
             SupervisorExit::Shutdown => {
+                // Unregister first, so the edge stops routing to this
+                // connection, then close it with an application code
+                // rather than leaving the edge to time it out.
                 let grace = shutdown.borrow().unwrap_or(DEFAULT_GRACE_PERIOD);
                 control.shutdown_graceful(grace).await;
+                closer.close(0u32.into(), b"client shutdown");
                 debug!(conn_index, "reactor: clean shutdown");
                 return;
             }
             SupervisorExit::ConnectionLost => {
+                drop(closer);
                 drop(control);
 
                 let mut attempt = 0u32;

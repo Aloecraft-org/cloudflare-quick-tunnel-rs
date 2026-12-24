@@ -197,5 +197,14 @@ async fn live_chunked_response_through_tunnel() {
         "expected bytes_out to cover both payloads"
     );
 
+    // Unregistering takes one round trip to the edge. Anything near
+    // the 30s grace period means the call never got there.
+    let shutdown_started = std::time::Instant::now();
     handle.shutdown().await.expect("shutdown");
+    let shutdown_took = shutdown_started.elapsed();
+    eprintln!("shutdown took {shutdown_took:?}");
+    assert!(
+        shutdown_took < Duration::from_secs(10),
+        "shutdown took {shutdown_took:?}"
+    );
 }

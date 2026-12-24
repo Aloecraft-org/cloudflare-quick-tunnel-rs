@@ -193,6 +193,31 @@ pub async fn register_connection(
         .open_bi()
         .await
         .map_err(|e| TunnelError::Register(format!("open_bi on control stream: {e}")))?;
+    register_on_stream(
+        recv.compat(),
+        send.compat_write(),
+        auth,
+        tunnel_id,
+        conn_index,
+        options,
+    )
+    .await
+}
+
+/// [`register_connection`] over an already-open control stream. Split
+/// out so the RPC driver can be exercised without a QUIC connection.
+async fn register_on_stream<R, W>(
+    reader: R,
+    writer: W,
+    auth: &TunnelAuth,
+    tunnel_id: Uuid,
+    conn_index: u8,
+    options: &ConnectionOptions,
+) -> Result<(RegistrationDetails, ControlSession), TunnelError>
+where
+    R: futures::io::AsyncRead + Unpin + Send + 'static,
+    W: futures::io::AsyncWrite + Unpin + Send + 'static,
+{
     // capnp-rpc's `RpcSystem` is `!Send` (internal Rc<RefCell<_>>),
     // so we can't drive it from a tokio task. Spawn a dedicated OS
     // thread with its own current-thread tokio runtime + LocalSet
@@ -220,10 +245,7 @@ pub async fn register_connection(
             let local = tokio::task::LocalSet::new();
             local.block_on(&rt, async move {
                 // Construct VatNetwork inside this thread because
-                // its internals are !Send (Rc<RefCell<…>>). We bridge
-                // the quinn streams to futures-io here too.
-                let reader = recv.compat();
-                let writer = send.compat_write();
+                // its internals are !Send (Rc<RefCell<…>>).
                 let network = Box::new(twoparty::VatNetwork::new(
                     reader,
                     writer,
@@ -308,10 +330,23 @@ pub async fn register_connection(
                 // mirrors cloudflared's `GracefulShutdown` —
                 // it lets the edge stop routing requests to our
                 // POP before we tear the QUIC stream down.
+                //
+                // The RPC system has to keep running meanwhile: it
+                // is what writes the call to the stream and reads
+                // the answer. Awaiting the promise on its own sends
+                // nothing and always runs out the full grace period.
                 if let Some(ShutdownCommand::Graceful(grace)) = shutdown_kind {
                     if sent_done {
-                        let req = server.unregister_connection_request();
-                        let _ = tokio::time::timeout(grace, req.send().promise).await;
+                        let unregister = server.unregister_connection_request().send().promise;
+                        let acked = tokio::time::timeout(grace, async {
+                            tokio::select! {
+                                reply = unregister => reply.is_ok(),
+                                _ = &mut rpc_system => false,
+                            }
+                        })
+                        .await
+                        .unwrap_or(false);
+                        debug!(acked, "unregisterConnection finished");
                     }
                 }
 
@@ -464,5 +499,96 @@ mod tests {
             DUPLICATE_CONNECTION_ERROR,
             "edge already has connection registered for the given connection identifier"
         );
+    }
+
+    /// Stand-in for the edge's end of the control stream.
+    struct FakeEdge {
+        unregistered: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl tunnelrpc_capnp::registration_server::Server for FakeEdge {
+        fn register_connection(
+            &mut self,
+            _: tunnelrpc_capnp::registration_server::RegisterConnectionParams,
+            mut results: tunnelrpc_capnp::registration_server::RegisterConnectionResults,
+        ) -> capnp::capability::Promise<(), capnp::Error> {
+            let mut details = results
+                .get()
+                .init_result()
+                .init_result()
+                .init_connection_details();
+            details.set_uuid(&[7u8; 16]);
+            details.set_location_name("test01");
+            capnp::capability::Promise::ok(())
+        }
+
+        fn unregister_connection(
+            &mut self,
+            _: tunnelrpc_capnp::registration_server::UnregisterConnectionParams,
+            _: tunnelrpc_capnp::registration_server::UnregisterConnectionResults,
+        ) -> capnp::capability::Promise<(), capnp::Error> {
+            self.unregistered
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            capnp::capability::Promise::ok(())
+        }
+    }
+
+    /// Regression test: the driver used to await the
+    /// `unregisterConnection` promise without running the RPC system,
+    /// so the call was never written to the stream. The edge was not
+    /// told, and every graceful shutdown lasted the whole grace period.
+    #[tokio::test]
+    async fn graceful_shutdown_unregisters_without_waiting_out_the_grace() {
+        let unregistered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (client_io, edge_io) = tokio::io::duplex(64 * 1024);
+        let (client_read, client_write) = tokio::io::split(client_io);
+        let (edge_read, edge_write) = tokio::io::split(edge_io);
+
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let edge: tunnelrpc_capnp::registration_server::Client =
+                    capnp_rpc::new_client(FakeEdge {
+                        unregistered: unregistered.clone(),
+                    });
+                let network = Box::new(twoparty::VatNetwork::new(
+                    edge_read.compat(),
+                    edge_write.compat_write(),
+                    rpc_twoparty_capnp::Side::Server,
+                    Default::default(),
+                ));
+                tokio::task::spawn_local(RpcSystem::new(network, Some(edge.client)));
+
+                let auth = TunnelAuth {
+                    account_tag: "account".into(),
+                    tunnel_secret: vec![1, 2, 3],
+                };
+                let options = ConnectionOptions::default_for_quick_tunnel("test/0.1");
+                let (details, control) = register_on_stream(
+                    client_read.compat(),
+                    client_write.compat_write(),
+                    &auth,
+                    Uuid::new_v4(),
+                    0,
+                    &options,
+                )
+                .await
+                .expect("register");
+                assert_eq!(details.location, "test01");
+                assert_eq!(details.uuid, Uuid::from_bytes([7u8; 16]));
+
+                let started = std::time::Instant::now();
+                control.shutdown_graceful(Duration::from_secs(30)).await;
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "graceful shutdown took {:?}",
+                    started.elapsed()
+                );
+                assert!(
+                    unregistered.load(std::sync::atomic::Ordering::SeqCst),
+                    "the edge never received unregisterConnection"
+                );
+            })
+            .await;
     }
 }

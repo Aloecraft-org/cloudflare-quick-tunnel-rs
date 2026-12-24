@@ -27,6 +27,10 @@ jobs:
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: cargo build
         run: cargo build --locked --all-targets
+      - name: cargo doc
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --no-deps
 
   # ── Unit tests across the platforms we ship for ─────────────────────────────
   test:
@@ -65,8 +69,10 @@ jobs:
           which cargo
           cargo --version
           rustc --version
-      - name: cargo test --lib
-        run: cargo test --locked --lib --all-features
+      # `--tests` adds the offline tests under tests/. The live ones
+      # there are `#[ignore]`, so they stay out of this job.
+      - name: cargo test --lib --tests
+        run: cargo test --locked --lib --tests --all-features
       - name: cargo test --doc
         run: cargo test --locked --doc --all-features
 

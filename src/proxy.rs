@@ -7,8 +7,8 @@
 //! - **Pooled HTTP/1.1** — for plain requests with no Upgrade /
 //!   chunked request body / Connection: close. Acquires a keep-alive
 //!   socket from [`crate::pool::Pool`], forwards the request, then
-//!   forwards the response body according to its framing (see
-//!   [`BodyFraming`]) and releases the socket back to the pool when
+//!   forwards the response body according to its framing (length,
+//!   chunked, or until close) and releases the socket back to the pool when
 //!   the response ended on a clean message boundary. Slashes
 //!   per-request socket connect cost.
 //!

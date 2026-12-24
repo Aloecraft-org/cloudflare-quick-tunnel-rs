@@ -153,5 +153,14 @@ async fn live_end_to_end_http_through_tunnel() {
         "expected non-zero bytes_out (response body)"
     );
 
+    // Unregistering takes one round trip to the edge. Anything near
+    // the 30s grace period means the call never got there.
+    let shutdown_started = std::time::Instant::now();
     handle.shutdown().await.expect("shutdown");
+    let shutdown_took = shutdown_started.elapsed();
+    eprintln!("shutdown took {shutdown_took:?}");
+    assert!(
+        shutdown_took < Duration::from_secs(10),
+        "shutdown took {shutdown_took:?}"
+    );
 }
