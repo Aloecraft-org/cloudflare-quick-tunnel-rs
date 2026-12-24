@@ -61,6 +61,9 @@ on top of shadow3aaa's fork of lordmacu's 0.3.1.
   for chunk extensions and trailers, close-delimited bodies, the
   stale-socket retry and a WebSocket upgrade). They drive the proxy
   offline against a scripted local origin.
+- A live test that serves a chunked, keep-alive response through a
+  real tunnel, and a manually triggered "Live tests" workflow that
+  runs every live test on a GitHub runner.
 
 ### Inherited from shadow3aaa's fork
 
